@@ -2,7 +2,9 @@
 //!
 //! It produces uncompressed image HDUs and the FITS
 //! tile-compression convention (`GZIP_1`, `RICE_1`, `HCOMPRESS_1`).
-//! Output is verified to be compatible with `astropy.io.fits`
+//! Every byte is encoded by [`fitsio_pure`] (header cards, padding, the tile grid,
+//! quantization and dithering, the codecs); this module maps an image and its
+//! metadata onto it. Output is verified to be compatible with `astropy.io.fits`
 //! and `cfitsio` in the test suite.
 //!
 //! # Entry points
@@ -65,11 +67,7 @@ mod card;
 mod compress;
 mod config;
 mod datetime;
-mod gzip;
-mod hcompress;
 mod hdu;
-mod quantize;
-mod rice;
 
 use chrono::{DateTime, Utc};
 use std::fs::OpenOptions;
@@ -79,9 +77,13 @@ use thiserror::Error;
 
 use crate::{EXPOSURE_KEY, FRAMEID_KEY, GenericLineItem, GenericValue, Metadata};
 
-use card::Header;
+use card::Cards;
 use config::Method;
-use hdu::{ImageView, bayer_pattern, colorspace_str};
+use fitsio_pure::compress::write_compressed_image;
+use fitsio_pure::header::serialize_header;
+use fitsio_pure::image_writer::ImageWriter;
+use fitsio_pure::primary::build_primary_header_extend;
+use hdu::{ImageView, Planar, bayer_pattern, colorspace_str};
 
 pub use config::{
     AutoTile, DitherSeed, FitsCompression, FitsCompressionKind, FixedTile, Gzip, Hcompress,
@@ -110,10 +112,22 @@ pub enum FitsError {
     /// A tile specification could not be applied to the image.
     #[error("invalid tile specification: {0}")]
     InvalidTiling(String),
+    /// `fitsio-pure` could not tile-compress the image.
+    #[error("tile compression failed: {0}")]
+    Compression(String),
 }
 
 /// `Result` alias for [`FitsError`].
 pub type FitsResult<T> = Result<T, FitsError>;
+
+/// A `fitsio_pure` failure: I/O as [`FitsError::Io`], anything else as
+/// [`FitsError::Compression`].
+fn fp_error(e: fitsio_pure::Error) -> FitsError {
+    match e {
+        fitsio_pure::Error::Io(e) => FitsError::Io(e),
+        e => FitsError::Compression(e.to_string()),
+    }
+}
 
 /// A multi-HDU FITS file open for writing, over any [`Write`] sink (a file by default,
 /// or an in-memory buffer — handy on `wasm32`, which has no filesystem).
@@ -158,7 +172,7 @@ pub fn create_fits_to<W: Write, C: Into<FitsCompression>>(
     mut sink: W,
     compress: C,
 ) -> FitsResult<FitsWriter<W>> {
-    sink.write_all(&primary_empty())?;
+    sink.write_all(&primary_empty()?)?;
     Ok(FitsWriter {
         out: sink,
         compress: compress.into(),
@@ -221,15 +235,14 @@ fn write_one<W: Write>(
     lead_primary: bool,
 ) -> FitsResult<()> {
     match &compress.0 {
-        Method::None => write_uncompressed(view, meta, &mut sink, lead_primary)?,
+        Method::None => write_uncompressed(view, meta, &mut sink, lead_primary),
         method => {
             if lead_primary {
-                sink.write_all(&primary_empty())?;
+                sink.write_all(&primary_empty()?)?;
             }
-            write_compressed(view, meta, method, &mut sink)?;
+            write_tiled(view, meta, method, &mut sink)
         }
     }
-    Ok(())
 }
 
 macro_rules! impl_fitswrite {
@@ -311,135 +324,78 @@ impl FitsWrite for crate::GenericImage<'_> {
 }
 
 /// An empty primary HDU (`NAXIS = 0`), block-padded.
-fn primary_empty() -> Vec<u8> {
-    let mut h = Header::new();
-    h.logical("SIMPLE", true, Some("conforms to FITS standard"))
-        .unwrap();
-    h.integer("BITPIX", 8, None).unwrap();
-    h.integer("NAXIS", 0, None).unwrap();
-    h.logical("EXTEND", true, None).unwrap();
-    h.finish()
+fn primary_empty() -> FitsResult<Vec<u8>> {
+    let cards = build_primary_header_extend(8, &[]).map_err(fp_error)?;
+    serialize_header(&cards).map_err(fp_error)
 }
 
-/// A plain (uncompressed) image HDU, streamed to `sink` (header, then the pixel
-/// data one row at a time, then block padding — the image is never buffered
-/// whole).
+/// A plain (uncompressed) image HDU, streamed to `sink` by `fitsio_pure`'s
+/// [`ImageWriter`] (header, then the pixels through a fixed-size buffer, then
+/// block padding — the image is never buffered whole).
 fn write_uncompressed<W: Write>(
     view: &ImageView<'_>,
     meta: &Metadata,
     sink: &mut W,
     primary: bool,
 ) -> FitsResult<()> {
-    let axes = view.axes();
-    let mut h = Header::new();
-
-    if primary {
-        h.logical("SIMPLE", true, Some("conforms to FITS standard"))?;
-        h.integer("BITPIX", view.bitpix(), None)?;
-        h.integer("NAXIS", axes.len() as i64, None)?;
-        for (i, &n) in axes.iter().enumerate() {
-            h.integer(&format!("NAXIS{}", i + 1), n as i64, None)?;
-        }
-        h.logical("EXTEND", true, None)?;
-    } else {
-        h.string("XTENSION", "IMAGE", Some("image extension"))?;
-        h.integer("BITPIX", view.bitpix(), None)?;
-        h.integer("NAXIS", axes.len() as i64, None)?;
-        for (i, &n) in axes.iter().enumerate() {
-            h.integer(&format!("NAXIS{}", i + 1), n as i64, None)?;
-        }
-        h.integer("PCOUNT", 0, None)?;
-        h.integer("GCOUNT", 1, None)?;
-    }
-
+    let mut h = Cards::new();
     if let Some(bz) = view.bzero() {
         h.integer("BZERO", bz, Some("offset for unsigned integers"))?;
         h.integer("BSCALE", 1, None)?;
     }
-    if let Some(bits) = view.adc_bits {
-        h.integer(
-            "BITADC",
-            bits as i64,
-            Some("meaningful ADC bits per sample"),
-        )?;
+    write_image_cards(&mut h, view, meta)?;
+    let extra = h.into_vec();
+
+    let (bitpix, axes) = (view.bitpix(), view.axes());
+    let mut writer = if primary {
+        let mut cards = build_primary_header_extend(bitpix, &axes).map_err(fp_error)?;
+        cards.extend(extra);
+        ImageWriter::new(sink, &cards)
+    } else {
+        ImageWriter::image_extension(sink, bitpix, &axes, &extra)
     }
-
-    write_common_cards(&mut h, view, meta.timestamp())?;
-    write_metadata(&mut h, meta)?;
-
-    sink.write_all(&h.finish())?;
-    view.write_native_be(sink)?;
-    card::pad_writer(sink, view.native_be_len())?;
+    .map_err(fp_error)?;
+    view.write_samples(&mut writer).map_err(fp_error)?;
+    writer.finish().map_err(fp_error)?;
     Ok(())
 }
 
-/// A tile-compressed image HDU (`BINTABLE` with `ZIMAGE = T`), streamed to `sink`.
-fn write_compressed<W: Write>(
+/// A `GZIP_1`, `RICE_1` or `HCOMPRESS_1` tile-compressed image HDU (`BINTABLE`
+/// with `ZIMAGE = T`), written to `sink` by `fitsio_pure::compress`, with this
+/// crate's own cards after the compression keywords.
+fn write_tiled<W: Write>(
     view: &ImageView<'_>,
     meta: &Metadata,
     method: &Method,
     sink: &mut W,
 ) -> FitsResult<()> {
-    let c = compress::build(view, method)?;
-    let quantized = c.quant.is_some();
-    let mut h = Header::new();
+    // `fitsio-pure` writes `BZERO`/`BSCALE` for `u16` itself.
+    let mut h = Cards::new();
+    write_image_cards(&mut h, view, meta)?;
+    let extra = h.into_vec();
 
-    h.string("XTENSION", "BINTABLE", Some("binary table extension"))?;
-    h.integer("BITPIX", 8, None)?;
-    h.integer("NAXIS", 2, None)?;
-    h.integer(
-        "NAXIS1",
-        c.row_bytes as i64,
-        Some("width of table row (bytes)"),
-    )?;
-    h.integer("NAXIS2", c.naxis2 as i64, Some("number of tiles"))?;
-    h.integer("PCOUNT", c.pcount as i64, Some("heap size (bytes)"))?;
-    h.integer("GCOUNT", 1, None)?;
-    h.integer("TFIELDS", if quantized { 3 } else { 1 }, None)?;
-    h.string("TTYPE1", "COMPRESSED_DATA", None)?;
-    h.string("TFORM1", "1PB", Some("variable-length array of bytes"))?;
-    if quantized {
-        h.string("TTYPE2", "ZSCALE", None)?;
-        h.string("TFORM2", "1D", None)?;
-        h.string("TTYPE3", "ZZERO", None)?;
-        h.string("TFORM3", "1D", None)?;
+    let naxes = view.axes();
+    match view.planar() {
+        Planar::U8(p) => {
+            let opts = compress::options(view, method, None)?;
+            write_compressed_image(sink, &naxes, &p, &opts, &extra)
+        }
+        Planar::U16(p) => {
+            let opts = compress::options(view, method, None)?;
+            write_compressed_image(sink, &naxes, &p, &opts, &extra)
+        }
+        Planar::F32(p) => {
+            let opts = compress::options(view, method, Some(&p))?;
+            write_compressed_image(sink, &naxes, &p, &opts, &extra)
+        }
     }
+    .map_err(fp_error)?;
+    Ok(())
+}
 
-    h.logical("ZIMAGE", true, Some("tile-compressed image"))?;
-    h.string("ZCMPTYPE", c.zcmptype, Some("compression algorithm"))?;
-    h.integer("ZBITPIX", c.zbitpix, Some("data type of original image"))?;
-    h.integer("ZNAXIS", c.zaxes.len() as i64, None)?;
-    for (i, &n) in c.zaxes.iter().enumerate() {
-        h.integer(&format!("ZNAXIS{}", i + 1), n as i64, None)?;
-    }
-    for (i, &n) in c.ztiles.iter().enumerate() {
-        h.integer(&format!("ZTILE{}", i + 1), n as i64, None)?;
-    }
-    if c.is_rice {
-        h.string("ZNAME1", "BLOCKSIZE", None)?;
-        h.integer("ZVAL1", 32, None)?;
-        h.string("ZNAME2", "BYTEPIX", None)?;
-        h.integer("ZVAL2", c.bytepix as i64, None)?;
-    }
-    if c.is_hcompress {
-        h.string("ZNAME1", "SCALE", Some("HCOMPRESS scale factor"))?;
-        h.real("ZVAL1", c.hscale as f64, Some("HCOMPRESS scale factor"))?;
-        h.string("ZNAME2", "SMOOTH", Some("HCOMPRESS smooth option"))?;
-        h.integer("ZVAL2", c.hsmooth as i64, Some("HCOMPRESS smooth option"))?;
-    }
-    if let Some(zdither0) = c.quant {
-        h.string(
-            "ZQUANTIZ",
-            "SUBTRACTIVE_DITHER_1",
-            Some("lossy float quantization"),
-        )?;
-        h.integer("ZDITHER0", zdither0 as i64, Some("dithering offset"))?;
-    }
-
-    if let Some(bz) = view.bzero() {
-        h.integer("BZERO", bz, Some("offset for unsigned integers"))?;
-        h.integer("BSCALE", 1, None)?;
-    }
+/// The cards every image HDU carries after its structural ones: `BITADC`, the
+/// image's own descriptive cards, then its metadata.
+fn write_image_cards(h: &mut Cards, view: &ImageView<'_>, meta: &Metadata) -> FitsResult<()> {
     if let Some(bits) = view.adc_bits {
         h.integer(
             "BITADC",
@@ -447,18 +403,12 @@ fn write_compressed<W: Write>(
             Some("meaningful ADC bits per sample"),
         )?;
     }
-
-    write_common_cards(&mut h, view, meta.timestamp())?;
-    write_metadata(&mut h, meta)?;
-
-    sink.write_all(&h.finish())?;
-    sink.write_all(&c.data)?;
-    card::pad_writer(sink, c.data.len())?;
-    Ok(())
+    write_common_cards(h, view, meta.timestamp())?;
+    write_metadata(h, meta)
 }
 
 /// `DATE-OBS`, `COLORSPC`, `BAYERPAT` — the image's own descriptive cards.
-fn write_common_cards(h: &mut Header, view: &ImageView<'_>, ts: DateTime<Utc>) -> FitsResult<()> {
+fn write_common_cards(h: &mut Cards, view: &ImageView<'_>, ts: DateTime<Utc>) -> FitsResult<()> {
     h.string(
         "DATE-OBS",
         &datetime::to_iso8601(ts),
@@ -477,7 +427,7 @@ fn write_common_cards(h: &mut Header, view: &ImageView<'_>, ts: DateTime<Utc>) -
 
 /// Emit the typed exposure plus one or more cards for every extra metadata entry,
 /// in insertion order.
-fn write_metadata(h: &mut Header, meta: &Metadata) -> FitsResult<()> {
+fn write_metadata(h: &mut Cards, meta: &Metadata) -> FitsResult<()> {
     let exp = meta.exposure();
     if !exp.is_zero() {
         h.integer(
@@ -508,7 +458,7 @@ fn write_metadata(h: &mut Header, meta: &Metadata) -> FitsResult<()> {
     Ok(())
 }
 
-fn write_item(h: &mut Header, key: &str, item: &GenericLineItem) -> FitsResult<()> {
+fn write_item(h: &mut Cards, key: &str, item: &GenericLineItem) -> FitsResult<()> {
     let comment = item.comment();
     match item.value() {
         GenericValue::Integer(v) => h.integer(key, *v, comment)?,
