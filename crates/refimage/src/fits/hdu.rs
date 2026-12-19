@@ -1,11 +1,14 @@
-//! Turning a `DynamicImage*` into FITS image bytes.
+//! Turning a `DynamicImage*` into the pixel order and cards of a FITS image.
 //!
 //! Multi-channel images are written **planar** (`NAXIS3 = channels`, all of channel 0,
 //! then channel 1, …); `refimage` stores channels interleaved, so this module
-//! de-interleaves. Unsigned 16-bit data is offset to signed (`BZERO = 32768`), which is
-//! how `astropy.io.fits` recognises it as `uint16`.
+//! de-interleaves. The bytes themselves (big-endian samples, the `BZERO = 32768`
+//! offset of `u16`, block padding) are written by `fitsio_pure`.
 
-use std::io::{self, Write};
+use std::borrow::Cow;
+use std::io::Write;
+
+use fitsio_pure::image_writer::ImageWriter;
 
 use crate::{ColorSpace, DynamicImageOwned, DynamicImageRef, ImageProps, PixelType};
 
@@ -34,62 +37,40 @@ enum Pixels<'a> {
     F32(&'a [f32]),
 }
 
-/// One image tile (a single row of one plane) in its FITS-native form.
-pub(super) enum Tile {
-    /// Signed 16-bit (`u16` image, already offset by `-32768`).
-    I16(Vec<i16>),
-    /// Signed 8-bit (`u8` image reinterpreted).
-    I8(Vec<i8>),
-    /// 32-bit float values (`f32` image).
-    F32(Vec<f32>),
-}
-
-impl Tile {
-    /// FITS-native big-endian bytes for this tile.
-    pub(super) fn to_be_bytes(&self) -> Vec<u8> {
-        match self {
-            Tile::I8(v) => v.iter().map(|&x| x as u8).collect(),
-            Tile::I16(v) => v.iter().flat_map(|x| x.to_be_bytes()).collect(),
-            Tile::F32(v) => v.iter().flat_map(|x| x.to_be_bytes()).collect(),
-        }
-    }
+/// The image's pixels in planar order (`NAXIS1` fastest, one channel plane after
+/// another), as `fitsio_pure::compress` takes them. Borrowed for one channel.
+pub(super) enum Planar<'a> {
+    U8(Cow<'a, [u8]>),
+    U16(Cow<'a, [u16]>),
+    F32(Cow<'a, [f32]>),
 }
 
 impl<'a> ImageView<'a> {
     pub(super) fn from_ref(img: &'a DynamicImageRef<'_>) -> Self {
-        let (w, h, ch) = (img.width(), img.height(), img.channels() as usize);
-        let cspace = img.color_space();
-        let adc_bits = sub_container_bits(img.pixel_type());
         let pixels = match img {
             DynamicImageRef::U8(r) => Pixels::U8(r.as_slice()),
             DynamicImageRef::U16(r) => Pixels::U16(r.as_slice()),
             DynamicImageRef::F32(r) => Pixels::F32(r.as_slice()),
         };
-        Self {
-            w,
-            h,
-            ch,
-            cspace,
-            adc_bits,
-            pixels,
-        }
+        Self::new(img, pixels)
     }
 
     pub(super) fn from_owned(img: &'a DynamicImageOwned) -> Self {
-        let (w, h, ch) = (img.width(), img.height(), img.channels() as usize);
-        let cspace = img.color_space();
-        let adc_bits = sub_container_bits(img.pixel_type());
         let pixels = match img {
             DynamicImageOwned::U8(r) => Pixels::U8(r.as_slice()),
             DynamicImageOwned::U16(r) => Pixels::U16(r.as_slice()),
             DynamicImageOwned::F32(r) => Pixels::F32(r.as_slice()),
         };
+        Self::new(img, pixels)
+    }
+
+    fn new<I: ImageProps>(img: &I, pixels: Pixels<'a>) -> Self {
         Self {
-            w,
-            h,
-            ch,
-            cspace,
-            adc_bits,
+            w: img.width(),
+            h: img.height(),
+            ch: img.channels() as usize,
+            cspace: img.color_space(),
+            adc_bits: sub_container_bits(img.pixel_type()),
             pixels,
         }
     }
@@ -108,10 +89,6 @@ impl<'a> ImageView<'a> {
         matches!(self.pixels, Pixels::U16(_)).then_some(32768)
     }
 
-    pub(super) fn is_float(&self) -> bool {
-        matches!(self.pixels, Pixels::F32(_))
-    }
-
     /// FITS axis lengths, fastest first: `[w, h]` or `[w, h, ch]`.
     pub(super) fn axes(&self) -> Vec<usize> {
         if self.ch > 1 {
@@ -121,124 +98,39 @@ impl<'a> ImageView<'a> {
         }
     }
 
-    /// Bytes per pixel of the compressed representation (`ZVAL2 = BYTEPIX`).
-    pub(super) fn bytepix(&self) -> usize {
+    /// The whole image in planar order, pixel values unchanged.
+    pub(super) fn planar(&self) -> Planar<'a> {
+        fn planar<T: Copy>(p: &[T], ch: usize) -> Cow<'_, [T]> {
+            if ch == 1 {
+                return Cow::Borrowed(p);
+            }
+            let mut out = Vec::with_capacity(p.len());
+            for plane in 0..ch {
+                out.extend(p[plane..].iter().step_by(ch).copied());
+            }
+            Cow::Owned(out)
+        }
         match self.pixels {
-            Pixels::U8(_) => 1,
-            Pixels::U16(_) => 2,
-            Pixels::F32(_) => 4,
+            Pixels::U8(p) => Planar::U8(planar(p, self.ch)),
+            Pixels::U16(p) => Planar::U16(planar(p, self.ch)),
+            Pixels::F32(p) => Planar::F32(planar(p, self.ch)),
         }
     }
 
-    /// The value at interleaved position `(plane, row, col)`.
-    fn interleaved_index(&self, plane: usize, row: usize, col: usize) -> usize {
-        (row * self.w + col) * self.ch + plane
-    }
-
-    /// Interleaved indices for a `tw`×`th` rectangle at `(x0, y0)` of `plane`, row-major.
-    fn rect_indices(
+    /// Stream the pixels into `writer` in planar order, one channel plane at a time,
+    /// without materialising a de-interleaved copy. `u16` is stored offset to `i16`,
+    /// as the `BZERO = 32768` card in its header says.
+    pub(super) fn write_samples<W: Write>(
         &self,
-        plane: usize,
-        x0: usize,
-        y0: usize,
-        tw: usize,
-        th: usize,
-    ) -> impl Iterator<Item = usize> + '_ {
-        (0..th).flat_map(move |ry| {
-            (0..tw).map(move |rx| self.interleaved_index(plane, y0 + ry, x0 + rx))
-        })
-    }
-
-    /// A rectangular tile of one plane, row-major, in FITS-native form. `u8` is
-    /// reinterpreted signed, `u16` is offset by `-32768`, `f32` passes through.
-    pub(super) fn rect_tile(
-        &self,
-        plane: usize,
-        x0: usize,
-        y0: usize,
-        tw: usize,
-        th: usize,
-    ) -> Tile {
-        let idx = self.rect_indices(plane, x0, y0, tw, th);
-        match self.pixels {
-            Pixels::U8(p) => Tile::I8(idx.map(|i| p[i] as i8).collect()),
-            Pixels::U16(p) => Tile::I16(idx.map(|i| (p[i] as i32 - 32768) as i16).collect()),
-            Pixels::F32(p) => Tile::F32(idx.map(|i| p[i]).collect()),
-        }
-    }
-
-    /// A rectangular tile as FITS-native `i32` — for HCOMPRESS, which is 2-D. `u8` stays
-    /// unsigned `0..=255`; `u16` is offset by `-32768`. `f32` is quantized separately.
-    pub(super) fn rect_i32(
-        &self,
-        plane: usize,
-        x0: usize,
-        y0: usize,
-        tw: usize,
-        th: usize,
-    ) -> Vec<i32> {
-        self.rect_indices(plane, x0, y0, tw, th)
-            .map(|i| match self.pixels {
-                Pixels::U8(p) => p[i] as i32,
-                Pixels::U16(p) => p[i] as i32 - 32768,
-                Pixels::F32(_) => unreachable!("f32 tiles are quantized before HCOMPRESS"),
-            })
-            .collect()
-    }
-
-    /// A rectangular `f32` tile, row-major (for per-tile quantization).
-    pub(super) fn rect_f32(
-        &self,
-        plane: usize,
-        x0: usize,
-        y0: usize,
-        tw: usize,
-        th: usize,
-    ) -> Vec<f32> {
-        match self.pixels {
-            Pixels::F32(p) => self
-                .rect_indices(plane, x0, y0, tw, th)
-                .map(|i| p[i])
-                .collect(),
-            _ => unreachable!("rect_f32 on a non-float image"),
-        }
-    }
-
-    /// The whole `f32` image, planar order (for the global noise estimate).
-    pub(super) fn planar_f32(&self) -> Vec<f32> {
-        let mut out = Vec::with_capacity(self.w * self.h * self.ch);
-        for plane in 0..self.ch {
-            out.extend(self.rect_f32(plane, 0, 0, self.w, self.h));
-        }
-        out
-    }
-
-    /// Number of bytes [`write_native_be`](Self::write_native_be) emits (the
-    /// uncompressed data section, before block padding).
-    pub(super) fn native_be_len(&self) -> usize {
-        self.w * self.h * self.ch * self.bytepix()
-    }
-
-    /// Stream the image to `w` as planar, big-endian, FITS-native bytes (one
-    /// image row at a time, so the whole blob is never materialised).
-    pub(super) fn write_native_be<W: Write>(&self, w: &mut W) -> io::Result<()> {
-        let mut row = Vec::with_capacity(self.w * self.bytepix());
-        for plane in 0..self.ch {
-            for y in 0..self.h {
-                row.clear();
-                for x in 0..self.w {
-                    let i = self.interleaved_index(plane, y, x);
-                    match self.pixels {
-                        // `u8` reinterpreted signed is a byte-for-byte identity.
-                        Pixels::U8(p) => row.push(p[i]),
-                        Pixels::U16(p) => {
-                            let v = (p[i] as i32 - 32768) as i16;
-                            row.extend_from_slice(&v.to_be_bytes());
-                        }
-                        Pixels::F32(p) => row.extend_from_slice(&p[i].to_be_bytes()),
-                    }
-                }
-                w.write_all(&row)?;
+        writer: &mut ImageWriter<W>,
+    ) -> fitsio_pure::Result<()> {
+        let ch = self.ch;
+        for plane in 0..ch {
+            match self.pixels {
+                Pixels::U8(p) => writer.write_iter(p[plane..].iter().step_by(ch).copied())?,
+                Pixels::U16(p) => writer
+                    .write_iter(p[plane..].iter().step_by(ch).map(|&v| (v ^ 0x8000) as i16))?,
+                Pixels::F32(p) => writer.write_iter(p[plane..].iter().step_by(ch).copied())?,
             }
         }
         Ok(())

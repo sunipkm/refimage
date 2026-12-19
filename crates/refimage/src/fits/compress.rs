@@ -1,120 +1,77 @@
-//! The tile-compressed `BINTABLE` HDU (`ZIMAGE` convention).
+//! The builder settings, translated into `fitsio_pure::compress` options.
 //!
-//! Tiling is resolved here from the caller's [`Tiling`] choice and the concrete image
-//! size: the default is one image row per tile for `GZIP_1` / `RICE_1` and one whole
-//! channel plane for `HCOMPRESS_1`, but [`Rice::tile_rows`](super::Rice::tile_rows) /
-//! [`Rice::tile_dims`](super::Rice::tile_dims) (and the same on the other builders) pick
-//! any rectangular grid. Tiles are numbered fastest-FITS-axis-first; edge tiles are
-//! clipped, not padded. Each tile is compressed independently; the bytes are
-//! concatenated into the table heap and pointed at by a `1PB` variable-length-array
-//! descriptor per row.
+//! `fitsio_pure::compress` writes the whole tile-compressed HDU (the binary
+//! table, every codec, quantization and dithering, the compression keywords).
+//! This module only resolves what the builders leave open against the concrete
+//! image: the tile grid, and for `f32` the one quantization step used across the
+//! whole image.
 //!
-//! Integer images (`u8` / `u16`) compress losslessly. `f32` + `Rice` / `Hcompress`
-//! quantizes each tile to 32-bit integers first ([`quantize`]); `ZSCALE` is constant and
-//! `ZZERO` is per-tile, both written as `1D` columns alongside `COMPRESSED_DATA`.
+//! Tiling defaults to one image row per tile for `GZIP_1` / `RICE_1` and one whole
+//! channel plane for `HCOMPRESS_1`; [`Rice::tile_rows`](super::Rice::tile_rows) /
+//! [`Rice::tile_dims`](super::Rice::tile_dims) (and the same on the other builders)
+//! pick any rectangular grid within a plane.
+//!
+//! `f32` + `Rice` / `Hcompress` is quantized with one step for the whole image:
+//! cfitsio's noise estimate of the image ([`noise_stats`]) divided by
+//! [`Quantize::level`](super::Quantize::level). `ZSCALE` is then the same in every
+//! tile and `ZZERO` is per-tile.
+
+use fitsio_pure::compress::{self as fp, TileCompression, noise_stats};
 
 use super::config::{DitherSeed, Method, Quantize, Tiling};
-use super::hdu::{ImageView, Tile};
-use super::{FitsError, FitsResult, gzip, hcompress, quantize, rice};
+use super::hdu::ImageView;
+use super::{FitsError, FitsResult};
 
-/// Everything `mod.rs` needs to emit a compressed image HDU.
-pub(super) struct Compressed {
-    pub zcmptype: &'static str,
-    pub zbitpix: i64,
-    pub zaxes: Vec<usize>,
-    pub ztiles: Vec<usize>,
-    pub bytepix: usize,
-    pub is_rice: bool,
-    /// `true` for `HCOMPRESS_1` — emits the `SCALE` / `SMOOTH` `ZNAME` cards.
-    pub is_hcompress: bool,
-    /// HCOMPRESS scale factor (`ZVAL1`); `0` = lossless.
-    pub hscale: i64,
-    /// HCOMPRESS `SMOOTH` flag (`ZVAL2`).
-    pub hsmooth: bool,
-    /// `Some` when `f32` data was quantized: carries `ZDITHER0`.
-    pub quant: Option<u32>,
-    pub naxis2: usize,
-    pub pcount: usize,
-    /// `NAXIS1` — table row width in bytes (8, or 24 when quantized).
-    pub row_bytes: usize,
-    /// Main table (fixed columns + descriptors) followed by the heap; not block-padded.
-    pub data: Vec<u8>,
-}
+/// cfitsio's `N_RESERVED_VALUES`: integers kept free below the quantized range.
+const N_RESERVED: f64 = 10.0;
 
-/// The chosen algorithm plus its resolved settings.
-enum Algo {
-    Gzip {
-        level: u8,
-    },
-    Rice(Quantize),
-    Hcompress {
-        scale: i32,
-        smooth: bool,
-        quantize: Quantize,
-    },
-}
-
-impl Algo {
-    fn is_hcompress(&self) -> bool {
-        matches!(self, Algo::Hcompress { .. })
-    }
-    fn hscale(&self) -> i32 {
-        match self {
-            Algo::Hcompress { scale, .. } => *scale,
-            _ => 0,
-        }
-    }
-    fn quantize(&self) -> Option<Quantize> {
-        match self {
-            Algo::Gzip { .. } => None,
-            Algo::Rice(q) => Some(*q),
-            Algo::Hcompress { quantize, .. } => Some(*quantize),
-        }
-    }
-}
-
-pub(super) fn build(view: &ImageView<'_>, method: &Method) -> FitsResult<Compressed> {
-    let (tiling, algo) = match method {
-        Method::None => unreachable!("caller handles None"),
-        Method::Gzip { tiling, level } => (tiling, Algo::Gzip { level: *level }),
-        Method::Rice { tiling, quantize } => (tiling, Algo::Rice(*quantize)),
+/// The `fitsio_pure` options for `method`, which must be a compressing one.
+/// `pixels` is the image in planar order when it is `f32` (for the step).
+pub(super) fn options(
+    view: &ImageView<'_>,
+    method: &Method,
+    pixels: Option<&[f32]>,
+) -> FitsResult<TileCompression> {
+    let quantize = |q: &Quantize| pixels.map(|p| global_quantize(view, p, q));
+    let (opts, tiling, quantize) = match method {
+        Method::Gzip { tiling, level } => (
+            TileCompression::gzip().gzip_level(*level).lossless(),
+            tiling,
+            None,
+        ),
+        Method::Rice {
+            tiling,
+            quantize: q,
+        } => (TileCompression::rice(), tiling, quantize(q)),
         Method::Hcompress {
             tiling,
             scale,
             smooth,
-            quantize,
+            quantize: q,
         } => (
+            TileCompression::hcompress()
+                // A negative scale is fitsio-pure's (and fpack's) absolute divisor.
+                .hcompress_scale(if *scale > 0 { -(*scale as f32) } else { 0.0 })
+                .hcompress_smooth(*smooth),
             tiling,
-            Algo::Hcompress {
-                scale: *scale,
-                smooth: *smooth,
-                quantize: *quantize,
-            },
+            quantize(q),
         ),
+        Method::None => unreachable!("uncompressed HDUs are written elsewhere"),
     };
-    build_tiled(view, tiling, &algo)
+    let hcompress = matches!(method, Method::Hcompress { .. });
+    let opts = opts.tile_dims(&tile_dims(view, tiling, hcompress)?);
+    Ok(match quantize {
+        Some(q) => opts.quantize(q),
+        None => opts,
+    })
 }
 
-/// The tile grid, resolved against the image size.
-struct Grid {
-    tx: usize,
-    ty: usize,
-    ntx: usize,
-    nty: usize,
-    /// `ZTILE1..ZTILEn`.
-    ztile: Vec<usize>,
-}
-
-fn resolve_grid(view: &ImageView<'_>, tiling: &Tiling, hcompress: bool) -> FitsResult<Grid> {
+/// `ZTILE1..ZTILEn` for `tiling` on this image.
+fn tile_dims(view: &ImageView<'_>, tiling: &Tiling, hcompress: bool) -> FitsResult<Vec<usize>> {
     let axes = view.axes();
-    let (mut tx, mut ty) = match tiling {
-        Tiling::Default => {
-            if hcompress {
-                (view.w, view.h)
-            } else {
-                (view.w, 1)
-            }
-        }
+    let (tx, ty) = match tiling {
+        Tiling::Default if hcompress => (view.w, view.h),
+        Tiling::Default => (view.w, 1),
         Tiling::Rows(n) => (view.w, (*n).max(1)),
         Tiling::Dims(d) => {
             if d.is_empty() || d.iter().take(2).any(|&v| v == 0) {
@@ -130,15 +87,13 @@ fn resolve_grid(view: &ImageView<'_>, tiling: &Tiling, hcompress: bool) -> FitsR
             (d[0], d.get(1).copied().unwrap_or(1))
         }
     };
-    tx = tx.min(view.w).max(1);
-    ty = ty.min(view.h).max(1);
+    let tx = tx.min(view.w).max(1);
+    let ty = ty.min(view.h).max(1);
 
-    let ntx = view.w.div_ceil(tx);
-    let nty = view.h.div_ceil(ty);
-
+    // Every HCOMPRESS tile, edge tiles included, must be at least 4×4.
     if hcompress {
-        let last_w = view.w - (ntx - 1) * tx;
-        let last_h = view.h - (nty - 1) * ty;
+        let last_w = view.w - (view.w.div_ceil(tx) - 1) * tx;
+        let last_h = view.h - (view.h.div_ceil(ty) - 1) * ty;
         if tx < 4 || ty < 4 || last_w < 4 || last_h < 4 {
             return Err(FitsError::HcompressTooSmall);
         }
@@ -147,123 +102,26 @@ fn resolve_grid(view: &ImageView<'_>, tiling: &Tiling, hcompress: bool) -> FitsR
     let mut ztile = vec![1usize; axes.len()];
     ztile[0] = tx;
     ztile[1] = ty;
-
-    Ok(Grid {
-        tx,
-        ty,
-        ntx,
-        nty,
-        ztile,
-    })
+    Ok(ztile)
 }
 
-fn build_tiled(view: &ImageView<'_>, tiling: &Tiling, algo: &Algo) -> FitsResult<Compressed> {
-    let grid = resolve_grid(view, tiling, algo.is_hcompress())?;
-
-    // Global quantization parameters (only for `f32` + Rice/Hcompress).
-    let quant = match algo.quantize() {
-        Some(q) if view.is_float() => {
-            let planar = view.planar_f32();
-            let delta = quantize::global_delta(&planar, view.w, view.h * view.ch, q.level);
-            let seed = match q.seed {
-                DitherSeed::Auto => {
-                    let tw = grid.tx.min(view.w);
-                    let th = grid.ty.min(view.h);
-                    quantize::dither_seed(&view.rect_f32(0, 0, 0, tw, th))
-                }
-                DitherSeed::Fixed(n) => n.clamp(1, 10_000),
-            };
-            Some((delta, seed))
-        }
-        _ => None,
+/// One quantization step for the whole `f32` image, and its dither seed.
+fn global_quantize(view: &ImageView<'_>, pixels: &[f32], q: &Quantize) -> fp::Quantize {
+    let stats = noise_stats(pixels, view.w, view.h * view.ch);
+    let noise = stats.estimate.best();
+    let step = if noise > 0.0 {
+        noise / q.level
+    } else if stats.max > stats.min {
+        // No measurable noise: spread the range over the whole integer axis.
+        (stats.max - stats.min) / (2.0 * i32::MAX as f64 - N_RESERVED - 1.0)
+    } else {
+        1.0
     };
-
-    let quantized = quant.is_some();
-    let row_bytes = if quantized { 24 } else { 8 };
-    let n_tiles = grid.ntx * grid.nty * view.ch;
-
-    let mut heap = Vec::new();
-    let mut table = Vec::with_capacity(n_tiles * row_bytes);
-
-    let mut tile_index = 0usize;
-    for plane in 0..view.ch {
-        for iy in 0..grid.nty {
-            for ix in 0..grid.ntx {
-                let x0 = ix * grid.tx;
-                let y0 = iy * grid.ty;
-                let tw = grid.tx.min(view.w - x0);
-                let th = grid.ty.min(view.h - y0);
-
-                let (compressed, zzero) = if let Some((delta, seed)) = quant {
-                    let f = view.rect_f32(plane, x0, y0, tw, th);
-                    let q = quantize::quantize_tile(&f, delta, tile_index, seed);
-                    let bytes = if algo.is_hcompress() {
-                        let mut d = q.idata;
-                        hcompress::compress(&mut d, tw, th, algo.hscale())
-                    } else {
-                        rice::encode_int(&q.idata)
-                    };
-                    (bytes, Some(q.zzero))
-                } else {
-                    let bytes = match algo {
-                        Algo::Gzip { level } => {
-                            gzip::gzip(&view.rect_tile(plane, x0, y0, tw, th).to_be_bytes(), *level)
-                        }
-                        Algo::Rice(_) => match view.rect_tile(plane, x0, y0, tw, th) {
-                            Tile::I16(v) => rice::encode_short(&v),
-                            Tile::I8(v) => rice::encode_byte(&v),
-                            Tile::F32(_) => unreachable!("float is quantized"),
-                        },
-                        Algo::Hcompress { scale, .. } => {
-                            let mut d = view.rect_i32(plane, x0, y0, tw, th);
-                            hcompress::compress(&mut d, tw, th, *scale)
-                        }
-                    };
-                    (bytes, None)
-                };
-
-                let offset = heap.len() as i32;
-                let nbytes = compressed.len() as i32;
-                table.extend_from_slice(&nbytes.to_be_bytes());
-                table.extend_from_slice(&offset.to_be_bytes());
-                if let Some((delta, _)) = quant {
-                    table.extend_from_slice(&delta.to_be_bytes());
-                    table.extend_from_slice(&zzero.unwrap_or(0.0).to_be_bytes());
-                }
-                heap.extend_from_slice(&compressed);
-                tile_index += 1;
-            }
-        }
-    }
-
-    let pcount = heap.len();
-    let mut data = table;
-    data.extend_from_slice(&heap);
-
-    let (zcmptype, is_rice, is_hcompress, hscale, hsmooth) = match algo {
-        Algo::Gzip { .. } => ("GZIP_1", false, false, 0i64, false),
-        Algo::Rice(_) => ("RICE_1", true, false, 0, false),
-        Algo::Hcompress { scale, smooth, .. } => {
-            ("HCOMPRESS_1", false, true, *scale as i64, *smooth)
-        }
+    let seed = match q.seed {
+        DitherSeed::Auto => fp::DitherSeed::Checksum,
+        DitherSeed::Fixed(n) => fp::DitherSeed::Fixed(n.clamp(1, 10_000) as u16),
     };
-    // BYTEPIX for Rice: 4 for quantized floats, else the pixel width.
-    let bytepix = if quantized { 4 } else { view.bytepix() };
-
-    Ok(Compressed {
-        zcmptype,
-        zbitpix: view.bitpix(),
-        zaxes: view.axes(),
-        ztiles: grid.ztile,
-        bytepix,
-        is_rice,
-        is_hcompress,
-        hscale,
-        hsmooth,
-        quant: quant.map(|(_, seed)| seed),
-        naxis2: n_tiles,
-        pcount,
-        row_bytes,
-        data,
-    })
+    fp::Quantize::new()
+        .step(step.max(f64::MIN_POSITIVE))
+        .seed(seed)
 }
